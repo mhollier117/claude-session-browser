@@ -29,10 +29,17 @@ Rules (see Clawdmeter/plan.md):
    sign-ins).
 
 The store is encrypted with Windows DPAPI (current user only).
+
+claude-web (a separate tool) switches accounts on the same store in the same
+format. Every store write, every renewal and every swap - in both tools - holds
+the shared lock file ``<store>/.lock``, so the two never renew the same account
+at once (a renewal kills the old renewal token: the loser would be marked for
+re-login).
 """
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import datetime
 import hashlib
@@ -317,8 +324,9 @@ def _iso_to_epoch(value) -> float:
 # --------------------------------------------------------------------------
 
 class AccountManager:
-    """All account operations. Thread-safe; swaps are also locked across
-    processes, so the app and the command line can't collide."""
+    """All account operations. Thread-safe; store writes, renewals and swaps
+    are also locked across processes, so the app, the command line and
+    claude-web can't collide."""
 
     def __init__(self, paths: Paths | None = None, http=None, codec=None,
                  clock=time.time, log=None):
@@ -328,6 +336,27 @@ class AccountManager:
         self.clock = clock
         self.log = log or (lambda msg: None)
         self._lock = threading.RLock()
+        self._file_depth = 0    # how deep this process holds the lock file
+
+    @contextlib.contextmanager
+    def _store_lock(self):
+        """The in-process lock plus the shared lock file ``<store>/.lock``.
+        Re-entrant within this process (a swap syncs and may renew inside
+        it), so the file is taken once and released by the outermost user."""
+        with self._lock:
+            if self._file_depth:
+                self._file_depth += 1
+                try:
+                    yield
+                finally:
+                    self._file_depth -= 1
+                return
+            with _FileLock(self.paths.store / ".lock"):
+                self._file_depth = 1
+                try:
+                    yield
+                finally:
+                    self._file_depth = 0
 
     # -- store records --------------------------------------------------------
 
@@ -353,7 +382,8 @@ class AccountManager:
 
     def _save_signin(self, uuid: str, rec: dict) -> None:
         data = json.dumps(rec).encode("utf-8")
-        _atomic_write(self._dir(uuid) / "signin.bin", self.codec.encode(data))
+        with self._store_lock():
+            _atomic_write(self._dir(uuid) / "signin.bin", self.codec.encode(data))
 
     def _meta(self, uuid: str) -> dict:
         try:
@@ -362,11 +392,12 @@ class AccountManager:
             return {}
 
     def _update_meta(self, uuid: str, **changes) -> dict:
-        meta = self._meta(uuid)
-        meta.update(changes)
-        meta["uuid"] = uuid
-        _write_json(self._dir(uuid) / "meta.json", meta)
-        return meta
+        with self._store_lock():
+            meta = self._meta(uuid)
+            meta.update(changes)
+            meta["uuid"] = uuid
+            _write_json(self._dir(uuid) / "meta.json", meta)
+            return meta
 
     def _state(self) -> dict:
         try:
@@ -375,9 +406,10 @@ class AccountManager:
             return {}
 
     def _set_state(self, **changes) -> None:
-        st = self._state()
-        st.update(changes)
-        _write_json(self.paths.store / "state.json", st)
+        with self._store_lock():
+            st = self._state()
+            st.update(changes)
+            _write_json(self.paths.store / "state.json", st)
 
     # -- live sign-in -----------------------------------------------------------
 
@@ -414,7 +446,7 @@ class AccountManager:
         signed in or the account couldn't be identified yet (offline, expired
         token): in that case nothing is stored, rather than risking filing one
         account's sign-in under another's id."""
-        with self._lock:
+        with self._store_lock():
             oauth = self._live_oauth()
             if not oauth:
                 self._set_state(live_uuid=None, live_fp=None)
@@ -460,7 +492,7 @@ class AccountManager:
 
     def swap_to(self, uuid: str) -> dict:
         """Make `uuid` the account Claude Code uses. Stores the current one first."""
-        with self._lock, _FileLock(self.paths.store / ".lock"):
+        with self._store_lock():
             rec = self._load_signin(uuid)
             if not rec or not rec.get("claudeAiOauth"):
                 raise AccountError("That account isn't in the store.")
@@ -510,7 +542,7 @@ class AccountManager:
     def prepare_new_login(self) -> str | None:
         """Store the current account, then remove only the Claude sign-in so
         `/login` in Claude Code can add another account. Never sends a logout."""
-        with self._lock, _FileLock(self.paths.store / ".lock"):
+        with self._store_lock():
             live = self.sync_live()
             if live is None and self._live_oauth():
                 raise AccountError(
@@ -531,10 +563,17 @@ class AccountManager:
     # -- renewal ----------------------------------------------------------------
 
     def renew(self, uuid: str) -> None:
-        with self._lock:
+        with self._store_lock():
             self._renew_locked(uuid)
 
+    def _expires_in(self, uuid: str) -> float:
+        """Seconds the stored access token has left."""
+        rec = self._load_signin(uuid) or {}
+        return ((rec.get("claudeAiOauth") or {}).get("expiresAt") or 0) / 1000 - self.clock()
+
     def _renew_locked(self, uuid: str) -> None:
+        """Caller holds _store_lock: the renewal token is read, used and
+        replaced under the shared lock."""
         if uuid == self._state().get("live_uuid"):
             raise AccountError("The live account is renewed by Claude Code, not by us.")
         rec = self._load_signin(uuid)
@@ -545,11 +584,14 @@ class AccountManager:
         if live and live.get("refreshToken") == oauth.get("refreshToken"):
             raise AccountError("That sign-in is currently live; Claude Code renews it.")
 
+        # 20 s, not 30: this runs under the shared lock, which the other tool
+        # treats as left behind after LOCK_STALE_S (30 s).
         code, data = self.http.post_json(TOKEN_URL, {
             "grant_type": "refresh_token",
             "refresh_token": oauth["refreshToken"],
             "client_id": CLIENT_ID,
-            "scope": " ".join(oauth.get("scopes") or ["user:inference"])})
+            "scope": " ".join(oauth.get("scopes") or ["user:inference"])},
+            timeout=20)
         if code != 200 or not data.get("access_token"):
             err = data.get("error") or f"HTTP {code}"
             if err == "invalid_grant":
@@ -581,11 +623,16 @@ class AccountManager:
         for uuid in self._uuids():
             if uuid == live or self._meta(uuid).get("needs_relogin"):
                 continue
-            rec = self._load_signin(uuid) or {}
-            exp = ((rec.get("claudeAiOauth") or {}).get("expiresAt") or 0) / 1000
-            if exp - self.clock() < RENEW_BEFORE_S:
+            if self._expires_in(uuid) < RENEW_BEFORE_S:
                 try:
-                    self.renew(uuid)
+                    with self._store_lock():
+                        # Checked again under the lock: claude-web may have
+                        # renewed it, or swapped it in, while we waited.
+                        if (uuid == self._state().get("live_uuid")
+                                or self._meta(uuid).get("needs_relogin")
+                                or self._expires_in(uuid) >= RENEW_BEFORE_S):
+                            continue
+                        self._renew_locked(uuid)
                 except AccountError as e:
                     self.log(f"accounts: {self._meta(uuid).get('nickname', uuid)}: {e}")
 
@@ -625,7 +672,7 @@ class AccountManager:
 
     def poll(self, uuid: str) -> dict | None:
         """Read one account's usage (free endpoint, no quota used)."""
-        with self._lock:
+        with self._store_lock():    # may renew the stored account first
             live = self._state().get("live_uuid")
             if uuid == live:
                 oauth = self._live_oauth() or {}
@@ -643,7 +690,7 @@ class AccountManager:
         if not token:
             return None
         code, data = self.http.get_json(f"{API_BASE}/api/oauth/usage", token)
-        with self._lock:
+        with self._store_lock():
             if code != 200 or not isinstance(data, dict):
                 self._update_meta(uuid, usage_error=data.get("error") if isinstance(data, dict) else f"HTTP {code}",
                                   usage_error_at=self.clock())
@@ -718,7 +765,7 @@ class AccountManager:
         self._update_meta(uuid, nickname=nickname)
 
     def remove(self, uuid: str) -> None:
-        with self._lock:
+        with self._store_lock():
             if uuid == self._state().get("live_uuid"):
                 raise AccountError("Can't remove the account that's signed in right now.")
             shutil.rmtree(self._dir(uuid), ignore_errors=True)

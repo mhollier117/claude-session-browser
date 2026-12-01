@@ -344,3 +344,65 @@ def test_store_folders_inherit_profile_acl(tmp_path):
         # tmp_path is made with 0o700, so OWNER RIGHTS may arrive inherited.)
         aces = [line for line in acl.splitlines() if ":(" in line]
         assert aces and all("(I)" in line for line in aces), acl
+
+
+# -- the lock shared with claude-web ---------------------------------------------
+
+def _hold_lock(paths, seconds):
+    """Another process (claude-web) holding <store>/.lock for a while."""
+    import threading
+    lock = paths.store / ".lock"
+    paths.store.mkdir(parents=True, exist_ok=True)
+    lock.write_text("99999")
+    t = threading.Timer(seconds, lambda: lock.unlink(missing_ok=True))
+    t.start()
+    return t
+
+
+def test_meta_writes_wait_for_the_shared_lock(env):
+    import time as _time
+    mgr, http, clock, paths = env
+    two_accounts(mgr, http, clock, paths)
+    t = _hold_lock(paths, 0.4)
+    start = _time.monotonic()
+    mgr.rename(UA, "Work")
+    assert _time.monotonic() - start >= 0.35
+    assert mgr._meta(UA)["nickname"] == "Work"
+    t.join()
+
+
+def test_renew_due_rechecks_under_the_lock(env):
+    """claude-web renewed A while we waited for its lock: no second renewal
+    (which would kill claude-web's new renewal token)."""
+    import threading
+    mgr, http, clock, paths = env
+    two_accounts(mgr, http, clock, paths)
+    clock.t += 28800
+    lock = paths.store / ".lock"
+    lock.write_text("99999")
+
+    def other_tool_renews_then_unlocks():
+        rec = mgr._load_signin(UA)
+        at, rt = http.issue(UA)
+        http.refresh_owner.pop(rec["claudeAiOauth"]["refreshToken"])
+        rec["claudeAiOauth"].update(accessToken=at, refreshToken=rt,
+                                    expiresAt=int((clock() + 28800) * 1000))
+        A._atomic_write(paths.store / UA / "signin.bin",
+                        json.dumps(rec).encode())
+        lock.unlink()
+
+    t = threading.Timer(0.3, other_tool_renews_then_unlocks)
+    t.start()
+    mgr.renew_due()
+    t.join()
+    assert not any(c[0] == "POST" for c in http.calls)
+    assert not mgr._meta(UA).get("needs_relogin")
+
+
+def test_swap_takes_the_lock_file_once_and_releases_it(env):
+    mgr, http, clock, paths = env
+    two_accounts(mgr, http, clock, paths)
+    clock.t += 28800 - 60                  # the swap renews A inside the lock
+    mgr.swap_to(UA)
+    assert not (paths.store / ".lock").exists()
+    assert mgr._file_depth == 0
