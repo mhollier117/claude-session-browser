@@ -291,13 +291,17 @@ class _FileLock:
                 os.write(fd, str(os.getpid()).encode())
                 os.close(fd)
                 return self
-            except FileExistsError:
+            except (FileExistsError, PermissionError):
+                # PermissionError: Windows refuses the create while the other
+                # holder (claude-web, now often) is deleting its lock file.
                 try:
                     if time.time() - self.path.stat().st_mtime > LOCK_STALE_S:
                         self.path.unlink()
                         continue
                 except FileNotFoundError:
                     continue
+                except PermissionError:
+                    pass
                 if time.time() - start > self.timeout:
                     raise AccountError("Another account operation is still running.")
                 time.sleep(0.05)
