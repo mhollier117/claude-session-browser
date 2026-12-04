@@ -1,7 +1,7 @@
 {
-  "version": "1.7.1.1",
-  "notes": "Clawdmeter: the session list tells the device which tool or backend each session runs on (Codex, GLM, Qwen), for firmware that colours sessions by it.",
-  "url": "https://github.com/mhollier117/claude-session-browser/releases/tag/v1.7.1.1",
-  "installer_url": "https://github.com/mhollier117/claude-session-browser/releases/download/v1.7.1.1/ClaudeSessionBrowser-Setup.exe",
-  "installer_sha256": "7733d86d0073f29a43b9b1c8ccc13b931278cc391b4b511400eb1f51a3c18a4a"
+  "version": "1.7.1.2",
+  "notes": "Accounts: renewals and every account-store write now take the shared store lock (with retries while Windows refuses the lock file), so Claude Session Browser and claude-web never renew or rewrite the same account at once.",
+  "url": "https://github.com/mhollier117/claude-session-browser/releases/tag/v1.7.1.2",
+  "installer_url": "https://github.com/mhollier117/claude-session-browser/releases/download/v1.7.1.2/ClaudeSessionBrowser-Setup.exe",
+  "installer_sha256": "fcbce4322e87fcf324b56f2cfc0a47c9c4cb9222cb8300d2abb9a3a0f93f1ed5"
 }
