@@ -1,7 +1,7 @@
 {
-  "version": "1.7.1.2",
-  "notes": "Accounts: renewals and every account-store write now take the shared store lock (with retries while Windows refuses the lock file), so Claude Session Browser and claude-web never renew or rewrite the same account at once.",
-  "url": "https://github.com/mhollier117/claude-session-browser/releases/tag/v1.7.1.2",
-  "installer_url": "https://github.com/mhollier117/claude-session-browser/releases/download/v1.7.1.2/ClaudeSessionBrowser-Setup.exe",
-  "installer_sha256": "fcbce4322e87fcf324b56f2cfc0a47c9c4cb9222cb8300d2abb9a3a0f93f1ed5"
+  "version": "1.7.1.3",
+  "notes": "Account names and emails lost in a power-loss crash come back on their own, and account data is written safely so a crash can't wipe it again",
+  "url": "https://github.com/mhollier117/claude-session-browser/releases/tag/v1.7.1.3",
+  "installer_url": "https://github.com/mhollier117/claude-session-browser/releases/download/v1.7.1.3/ClaudeSessionBrowser-Setup.exe",
+  "installer_sha256": "11ce9a8217374b15a879953d64e570e804e205984503562d1a7adab7526107ba"
 }
