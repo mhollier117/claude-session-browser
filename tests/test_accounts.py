@@ -261,6 +261,58 @@ def test_poll_reads_usage_and_room(env):
     assert by[UA]["usage"]["s_reset_at"] > 0
 
 
+def _meta_path(paths, uuid):
+    return paths.store / uuid / "meta.json"
+
+
+def test_poll_restores_name_and_email_a_crash_zeroed(env):
+    """2026-12-08: a power loss left meta.json files as zero bytes; read as
+    empty and written back, every account lost its nickname and email."""
+    mgr, http, clock, paths = env
+    two_accounts(mgr, http, clock, paths)
+    _meta_path(paths, UA).write_bytes(b"\x00" * 600)
+    clock.t += 600
+    mgr.poll_due()
+    meta = mgr._meta(UA)
+    assert meta["email"] == "a@x.com" and meta["nickname"] == "a" and meta["plan"] == "Max"
+    assert _meta_path(paths, UA).with_name("meta.json.zeroed").exists()
+
+
+def test_poll_replaces_only_the_id_stand_in_never_a_chosen_nickname(env):
+    mgr, http, clock, paths = env
+    two_accounts(mgr, http, clock, paths)
+    mgr._update_meta(UA, nickname=UA[:8])
+    mgr._update_meta(UB, nickname="Work", email="")
+    clock.t += 600
+    mgr.poll_due()
+    assert mgr._meta(UA)["nickname"] == "a"
+    assert mgr._meta(UB)["nickname"] == "Work" and mgr._meta(UB)["email"] == "b@x.com"
+
+
+def test_identified_without_email_gets_no_id_stand_in(env):
+    mgr, http, clock, paths = env
+    login(paths, http, UA, clock)
+    mgr.sync_live()
+    _meta_path(paths, UA).write_text(json.dumps({"uuid": UA, "refresh_fp": mgr._meta(UA)["refresh_fp"]}))
+    http.offline = True
+    assert mgr.sync_live() == UA        # known by fingerprint, no profile read
+    assert "nickname" not in mgr._meta(UA)
+    http.offline = False
+    clock.t += 60
+    mgr.poll_due()
+    assert mgr._meta(UA)["nickname"] == "a"
+
+
+def test_an_unreadable_meta_is_never_written_back_as_empty(env):
+    mgr, http, clock, paths = env
+    two_accounts(mgr, http, clock, paths)
+    half = '{"nickname": "Work", "email": '
+    _meta_path(paths, UB).write_text(half)
+    with pytest.raises(A.AccountError):
+        mgr._update_meta(UB, usage_error="x")
+    assert _meta_path(paths, UB).read_text() == half
+
+
 def test_account_without_a_five_hour_limit():
     """Max 20x (seen 2026-11): five_hour is null even while in use."""
     u = A.AccountManager.parse_usage(

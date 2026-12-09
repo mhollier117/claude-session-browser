@@ -255,6 +255,11 @@ def _atomic_write(path: Path, data: bytes) -> None:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(data)
+        # On disk before the rename: without it a power loss can leave the
+        # renamed file as zero bytes, and a meta.json of zeros read as empty
+        # lost every account's nickname and email (2026-12-08).
+        f.flush()
+        os.fsync(f.fileno())
     try:
         for attempt in range(20):
             try:
@@ -267,6 +272,50 @@ def _atomic_write(path: Path, data: bytes) -> None:
     finally:
         if tmp.exists():
             tmp.unlink()
+
+
+def _read_for_update(path: Path) -> dict:
+    """The JSON object a read-modify-write starts from. A file that exists but
+    can't be read is never taken for an empty one, since writing the merge back
+    would drop every field in it (nickname, email): a sharing violation is
+    retried, then raised, so that write is skipped. Only crash debris, a file
+    of zero bytes, counts as empty, after a copy is kept beside it."""
+    for attempt in range(11):
+        try:
+            raw = path.read_bytes()
+            break
+        except FileNotFoundError:
+            return {}
+        except PermissionError:
+            if attempt == 10:
+                raise AccountError(f"{path.name} couldn't be read; nothing was changed.")
+            time.sleep(0.05 * (attempt + 1))
+    text = raw.decode("utf-8", errors="replace").lstrip("﻿")
+    if not text.strip():
+        return {}
+    try:
+        value = json.loads(text)
+    except ValueError:
+        if raw and not raw.strip(b"\x00"):
+            try:
+                path.with_name(path.name + ".zeroed").write_bytes(raw)
+            except OSError:
+                pass
+            return {}
+        raise AccountError(f"{path.name} isn't valid JSON; nothing was changed.")
+    return value if isinstance(value, dict) else {}
+
+
+def _default_nickname(uuid: str, meta: dict, email: str) -> dict:
+    """The nickname an account gets by default: its email's local part. Given
+    only when it has none, or only the id stand-in (uuid[:8], which an account
+    identified without its email used to get and then kept for good). Without
+    an email nothing is written: the list shows the id meanwhile."""
+    current = meta.get("nickname") or ""
+    if current and current != uuid[:8]:
+        return {}
+    local = (email or "").split("@")[0]
+    return {"nickname": local[:NICKNAME_MAX]} if local else {}
 
 
 def _write_json(path: Path, data) -> None:
@@ -397,7 +446,9 @@ class AccountManager:
 
     def _update_meta(self, uuid: str, **changes) -> dict:
         with self._store_lock():
-            meta = self._meta(uuid)
+            # Never from _meta(): its {} for an unreadable file would be
+            # written back, dropping the nickname and email.
+            meta = _read_for_update(self._dir(uuid) / "meta.json")
             meta.update(changes)
             meta["uuid"] = uuid
             _write_json(self._dir(uuid) / "meta.json", meta)
@@ -411,7 +462,7 @@ class AccountManager:
 
     def _set_state(self, **changes) -> None:
         with self._store_lock():
-            st = self._state()
+            st = _read_for_update(self.paths.store / "state.json")
             st.update(changes)
             _write_json(self.paths.store / "state.json", st)
 
@@ -485,9 +536,8 @@ class AccountManager:
                                display_name=profile["display_name"])
             if "added_at" not in meta:
                 changes["added_at"] = self.clock()
-            if not meta.get("nickname"):
-                email = changes.get("email") or meta.get("email") or ""
-                changes["nickname"] = (email.split("@")[0] or uuid[:8])[:NICKNAME_MAX]
+            changes.update(_default_nickname(
+                uuid, meta, changes.get("email") or meta.get("email") or ""))
             self._update_meta(uuid, **changes)
             self._set_state(live_uuid=uuid, live_fp=rfp)
             return uuid
@@ -694,13 +744,34 @@ class AccountManager:
         if not token:
             return None
         code, data = self.http.get_json(f"{API_BASE}/api/oauth/usage", token)
+        # An account that lost its email or name (a meta.json a crash left
+        # unreadable is read as empty) gets them back from its profile, read
+        # with the same token, once: afterwards it has an email.
+        profile = None
+        if code == 200:
+            before = self._meta(uuid)
+            nick = before.get("nickname") or ""
+            if not before.get("email") or not nick or nick == uuid[:8]:
+                try:
+                    profile = self._profile(token)
+                except Exception:
+                    profile = None
         with self._store_lock():
             if code != 200 or not isinstance(data, dict):
                 self._update_meta(uuid, usage_error=data.get("error") if isinstance(data, dict) else f"HTTP {code}",
                                   usage_error_at=self.clock())
                 return None
             usage = self.parse_usage(data, self.clock())
-            self._update_meta(uuid, usage=usage, usage_error=None)
+            changes = {"usage": usage, "usage_error": None}
+            if profile and profile["uuid"] == uuid:
+                meta = self._meta(uuid)
+                if not meta.get("email"):
+                    changes.update(email=profile["email"], plan=profile["plan"],
+                                   display_name=profile["display_name"])
+                changes.update(_default_nickname(uuid, meta, meta.get("email") or profile["email"]))
+                if "added_at" not in meta:
+                    changes["added_at"] = self.clock()
+            self._update_meta(uuid, **changes)
             return usage
 
     def poll_all(self) -> None:
